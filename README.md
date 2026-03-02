@@ -10,6 +10,7 @@ Bash scripts for managing the **apprenticeship-demo-org** GitHub organization vi
 |---|---|
 | `org-mgmt.sh` | Single entry-point script — all logic lives here |
 | `ruleset.json` | Generated ruleset payload consumed by the GitHub Rulesets API. Edit this file to customise rules; delete it to regenerate from defaults on the next `ruleset apply` run. |
+| `security-config.json` | Generated code-security configuration payload. Controls which GitHub security features (Dependabot, secret scanning, CodeQL, etc.) are enabled on new repos. Delete it to regenerate from defaults on the next `org disable-codeql` run. |
 
 ---
 
@@ -144,6 +145,31 @@ Read-only. Prints the current state of org permissions, all rulesets, and the `a
 ./org-mgmt.sh org audit
 ```
 
+#### `org disable-codeql`
+Creates (or updates) a custom org code-security configuration named `no-codeql` and sets it as the **default for all new repositories**. This prevents the GitHub-managed CodeQL workflow from being auto-enabled on repos created from templates or from scratch.
+
+The configuration keeps all other security features active:
+
+| Feature | Default |
+|---|---|
+| Advanced Security | enabled |
+| Dependency graph | enabled |
+| Dependabot alerts | enabled |
+| Dependabot security updates | enabled |
+| Secret scanning | enabled |
+| Secret scanning push protection | enabled |
+| **CodeQL default setup** | **disabled** |
+
+```bash
+# Preview what would happen
+./org-mgmt.sh --dry-run org disable-codeql
+
+# Apply
+./org-mgmt.sh org disable-codeql
+```
+
+> **Note:** This only affects **new** repos going forward. Repos that already had CodeQL enabled before running this command are unaffected — disable it per-repo via **Repo → Settings → Code security** if needed.
+
 ---
 
 ## Typical workflow
@@ -164,6 +190,19 @@ Read-only. Prints the current state of org permissions, all rulesets, and the `a
 
 # 5. To tear everything down
 ./org-mgmt.sh --force ruleset remove
+```
+
+---
+
+## Customising the security config
+
+`security-config.json` is generated once on first run and never overwritten. Edit it to enable or disable individual security features — valid values for each field are `"enabled"`, `"disabled"`, or `"not_set"` — then re-run `org disable-codeql` to push the changes.
+
+To reset to defaults, delete the file and re-run:
+
+```bash
+rm security-config.json
+./org-mgmt.sh org disable-codeql
 ```
 
 ---

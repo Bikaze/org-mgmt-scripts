@@ -1,0 +1,11 @@
+{
+  "name": "no-codeql",
+  "description": "Org default — all security features except CodeQL default setup",
+  "advanced_security": "enabled",
+  "dependency_graph": "enabled",
+  "dependabot_alerts": "enabled",
+  "dependabot_security_updates": "enabled",
+  "secret_scanning": "enabled",
+  "secret_scanning_push_protection": "enabled",
+  "code_scanning_default_setup": "disabled"
+}

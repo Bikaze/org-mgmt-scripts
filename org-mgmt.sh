@@ -39,6 +39,11 @@ TEAM_MEMBERS=(
 # Number of approving reviews required before a PR can be merged
 REQUIRED_APPROVALS=1
 
+# Name and path for the org code-security configuration JSON
+# (generated once, freely editable, used by 'org disable-codeql')
+SECURITY_CONFIG_NAME="no-codeql"
+SECURITY_CONFIG_JSON="${SCRIPT_DIR}/security-config.json"
+
 # Runtime flags — set by the dispatcher after parsing CLI arguments.
 # Defined here so 'set -u' never fires on an unbound variable.
 DRY_RUN=false
@@ -156,6 +161,17 @@ get_team_id() {
   local msg
   msg=$(echo "$response" | jq -r '.message // empty' 2>/dev/null || echo "$response")
   die "Unexpected error fetching team '${TEAM_SLUG}': ${msg}"
+}
+
+# get_security_config_id
+#   Returns the numeric ID of the org code-security configuration named
+#   SECURITY_CONFIG_NAME, or an empty string if it does not yet exist.
+get_security_config_id() {
+  if [[ "$DRY_RUN" == "true" ]]; then echo ""; return 0; fi
+  gh api "/orgs/${ORG}/code-security/configurations" 2>/dev/null \
+    | jq -r --arg name "$SECURITY_CONFIG_NAME" '.[] | select(.name == $name) | .id' \
+    2>/dev/null \
+    || echo ""
 }
 
 # get_ruleset_id
@@ -452,6 +468,81 @@ cmd_ruleset_status() {
 }
 
 # =============================================================================
+# SECTION 4b — CODE-SECURITY CONFIG
+# =============================================================================
+
+# generate_security_config_json
+#   Writes SECURITY_CONFIG_JSON with CodeQL default-setup disabled and all
+#   other recommended security features enabled.
+#   Only called when the file does not already exist.
+generate_security_config_json() {
+  log_info "Generating '${SECURITY_CONFIG_JSON}'..."
+  jq -n \
+    --arg name "$SECURITY_CONFIG_NAME" \
+    '{
+      name:                          $name,
+      description:                   "Org default — all security features except CodeQL default setup",
+      advanced_security:             "enabled",
+      dependency_graph:              "enabled",
+      dependabot_alerts:             "enabled",
+      dependabot_security_updates:   "enabled",
+      secret_scanning:               "enabled",
+      secret_scanning_push_protection: "enabled",
+      code_scanning_default_setup:   "disabled"
+    }' > "$SECURITY_CONFIG_JSON" \
+    || die "Failed to write '${SECURITY_CONFIG_JSON}'. Check directory permissions."
+  log_info "Security config JSON written to '${SECURITY_CONFIG_JSON}'."
+  log_warn "You can edit '${SECURITY_CONFIG_JSON}' to customise settings before re-running."
+  log_warn "Delete the file to regenerate it from defaults on the next run."
+}
+
+# cmd_org_disable_codeql
+#   Creates (or updates) a custom org code-security configuration that has
+#   code_scanning_default_setup=disabled, then sets it as the default for all
+#   new repos.  This permanently prevents the GitHub-managed CodeQL workflow
+#   from being auto-enabled on repos created from templates.
+cmd_org_disable_codeql() {
+  # Generate JSON if missing
+  if [[ -f "$SECURITY_CONFIG_JSON" ]]; then
+    log_info "Using existing '${SECURITY_CONFIG_JSON}'. Delete it to regenerate defaults."
+  else
+    generate_security_config_json
+  fi
+
+  # Validate JSON before hitting the API
+  if ! jq empty "$SECURITY_CONFIG_JSON" 2>/dev/null; then
+    die "'${SECURITY_CONFIG_JSON}' is not valid JSON. Fix it and re-run 'org disable-codeql'."
+  fi
+
+  local cfg_id
+  cfg_id=$(get_security_config_id)
+
+  if [[ -z "$cfg_id" ]]; then
+    log_info "Creating code-security configuration '${SECURITY_CONFIG_NAME}'..."
+    local result
+    result=$(gh_api -X POST "/orgs/${ORG}/code-security/configurations" --input "$SECURITY_CONFIG_JSON")
+    if [[ "$DRY_RUN" != "true" ]]; then
+      cfg_id=$(echo "$result" | jq -r '.id')
+      log_info "Configuration '${SECURITY_CONFIG_NAME}' created (id: ${cfg_id})."
+    fi
+  else
+    log_info "Configuration '${SECURITY_CONFIG_NAME}' already exists (id: ${cfg_id}). Updating..."
+    gh_api -X PATCH "/orgs/${ORG}/code-security/configurations/${cfg_id}" \
+      --input "$SECURITY_CONFIG_JSON" > /dev/null
+    log_info "Configuration updated."
+  fi
+
+  # Set this config as the default for all new repos
+  [[ "$DRY_RUN" == "true" ]] && { log_info "[DRY-RUN] Would set '${SECURITY_CONFIG_NAME}' as org default for new repos."; return 0; }
+  log_info "Setting '${SECURITY_CONFIG_NAME}' as the org default for all new repos..."
+  gh_api -X PUT "/orgs/${ORG}/code-security/configurations/${cfg_id}/defaults" \
+    -f default_for_new_repos=all > /dev/null
+  log_info "Done. New repos (including from templates) will no longer auto-enable CodeQL."
+  log_warn "Existing repos that already have CodeQL enabled are unaffected."
+  log_warn "To clean those up, run: 'org disable-codeql-existing' (or manually via repo settings)."
+}
+
+# =============================================================================
 # SECTION 5 — ORG HARDENING
 # =============================================================================
 
@@ -635,6 +726,11 @@ usage() {
   printf "  ${b}org audit${r}\n"
   printf "      Print current state of org settings, rulesets, and team membership.\n"
   printf "\n"
+  printf "  ${b}org disable-codeql${r}\n"
+  printf "      Create a custom org code-security config with CodeQL default-setup\n"
+  printf "      disabled, then set it as the default for all new repos. Prevents\n"
+  printf "      the GitHub-managed CodeQL workflow from auto-running on new repos.\n"
+  printf "\n"
   printf "  ${b}help${r}\n"
   printf "      Show this message.\n"
   printf "\n"
@@ -701,7 +797,8 @@ main() {
         require-2fa)      cmd_org_require_2fa      ;;
         enable-security)  cmd_org_enable_security  ;;
         audit)            cmd_org_audit            ;;
-        "")               usage; die "Missing subcommand for 'org'. Expected: harden | require-2fa | enable-security | audit" ;;
+        disable-codeql)   cmd_org_disable_codeql   ;;
+        "")               usage; die "Missing subcommand for 'org'. Expected: harden | require-2fa | enable-security | audit | disable-codeql" ;;
         *)                usage; die "Unknown subcommand: 'org ${subcommand}'" ;;
       esac
       ;;
