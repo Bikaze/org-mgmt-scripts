@@ -44,6 +44,12 @@ REQUIRED_APPROVALS=1
 SECURITY_CONFIG_NAME="no-codeql"
 SECURITY_CONFIG_JSON="${SCRIPT_DIR}/security-config.json"
 
+# GitHub App credentials for CI Automation Bot.
+# Used by 'org app-secrets' and 'org app-bypass'.
+# Override at runtime with --app-id and --pem-file flags.
+CI_APP_ID="3018009"
+CI_PEM_FILE="${HOME}/Downloads/amalitech-ci-automation-bot.2026-03-05.private-key.pem"
+
 # Runtime flags — set by the dispatcher after parsing CLI arguments.
 # Defined here so 'set -u' never fires on an unbound variable.
 DRY_RUN=false
@@ -186,7 +192,35 @@ get_ruleset_id() {
     2>/dev/null \
     || echo ""
 }
+# get_org_installation_id
+#   Returns the installation ID for the GitHub App whose numeric App ID matches
+#   CI_APP_ID, scoped to ORG (i.e. the app must be installed org-wide).
+#   The installation ID — not the App ID — is what the rulesets API requires
+#   as actor_id when actor_type is "Integration".
+#   Dies with actionable instructions if the app is not yet installed.
+get_org_installation_id() {
+  if [[ "$DRY_RUN" == "true" ]]; then echo "0"; return 0; fi
 
+  local response
+  response=$(gh api --paginate "/orgs/${ORG}/installations?per_page=100" 2>&1) \
+    || die "Failed to list app installations for '${ORG}': $response"
+
+  local install_id
+  install_id=$(echo "$response" \
+    | jq -r --argjson app_id "$CI_APP_ID" \
+        '.installations // . | .[] | select(.app_id == $app_id) | .id' \
+    2>/dev/null || true)
+
+  if [[ -z "$install_id" ]]; then
+    log_error "GitHub App (id: ${CI_APP_ID}) is not installed on org '${ORG}'."
+    log_error "Install it via the web UI:"
+    log_error "  https://github.com/organizations/${ORG}/settings/apps"
+    log_error "  → Configure → Install → select repositories (or 'All repositories')"
+    die "App not installed. Install it and re-run."
+  fi
+
+  echo "$install_id"
+}
 # =============================================================================
 # SECTION 3 — AUTOMATIC TEAM BOOTSTRAP
 #
@@ -625,6 +659,117 @@ cmd_org_enable_security() {
   log_info "Security features enabled on ${count} repo(s). ${failed} skipped/failed (see warnings above)."
 }
 
+# cmd_org_app_secrets
+#   Sets two org-level Actions secrets that allow workflows to authenticate as
+#   the CI Automation Bot GitHub App:
+#     • CI_APP_ID          — the numeric App ID
+#     • CI_APP_PRIVATE_KEY — the contents of the .pem private key file
+#
+#   Prerequisites (one-time, web UI):
+#     1. Go to https://github.com/organizations/${ORG}/settings/apps/new
+#     2. Name: "CI Automation Bot"; uncheck Active under Webhooks
+#     3. Permissions: Contents → Read & write, Metadata → Read-only
+#     4. Click "Create GitHub App" — note the App ID at the top of the page
+#     5. Scroll down → "Generate a private key" → saves a .pem file
+#     6. Update CI_APP_ID and CI_PEM_FILE in this script (or use --app-id / --pem-file)
+cmd_org_app_secrets() {
+  [[ -z "$CI_APP_ID" ]]  && die "CI_APP_ID is not set. Use --app-id <id> or edit the config block."
+  [[ -z "$CI_PEM_FILE" ]] && die "CI_PEM_FILE is not set. Use --pem-file <path> or edit the config block."
+
+  if [[ "$DRY_RUN" != "true" ]]; then
+    [[ -f "$CI_PEM_FILE" ]] || die "PEM file not found: '${CI_PEM_FILE}'"
+    [[ -r "$CI_PEM_FILE" ]] || die "PEM file is not readable: '${CI_PEM_FILE}'"
+  fi
+
+  log_info "Setting org secret CI_APP_ID (value: ${CI_APP_ID})..."
+  if [[ "$DRY_RUN" == "true" ]]; then
+    log_info "[DRY-RUN] gh secret set CI_APP_ID --org '${ORG}' --visibility all --body '${CI_APP_ID}'"
+  else
+    gh secret set CI_APP_ID \
+      --org "${ORG}" \
+      --visibility all \
+      --body "${CI_APP_ID}" \
+      || die "Failed to set secret CI_APP_ID."
+    log_info "  CI_APP_ID set."
+  fi
+
+  log_info "Setting org secret CI_APP_PRIVATE_KEY from '${CI_PEM_FILE}'..."
+  if [[ "$DRY_RUN" == "true" ]]; then
+    log_info "[DRY-RUN] gh secret set CI_APP_PRIVATE_KEY --org '${ORG}' --visibility all < '${CI_PEM_FILE}'"
+  else
+    gh secret set CI_APP_PRIVATE_KEY \
+      --org "${ORG}" \
+      --visibility all \
+      < "${CI_PEM_FILE}" \
+      || die "Failed to set secret CI_APP_PRIVATE_KEY."
+    log_info "  CI_APP_PRIVATE_KEY set."
+  fi
+
+  log_info "Done. Verify with: gh secret list --org '${ORG}'"
+  log_warn "Next step: install the app org-wide if you haven't yet, then run 'org app-bypass'."
+}
+
+# cmd_org_app_bypass
+#   Adds the CI Automation Bot GitHub App as a bypass actor on the org ruleset
+#   so it can push directly to protected branches without opening a PR.
+#
+#   Requires:
+#     • The ruleset to exist  (run 'ruleset apply' first)
+#     • The app to be installed org-wide (run 'org app-secrets' + install via web UI first)
+#
+#   The bypass actor entry uses:
+#     actor_type: "Integration"  (correct type for GitHub Apps in rulesets)
+#     actor_id:   CI_APP_ID      (the numeric App ID — NOT the installation ID)
+#     bypass_mode: "always"
+cmd_org_app_bypass() {
+  [[ -z "$CI_APP_ID" ]] && die "CI_APP_ID is not set. Use --app-id <id> or edit the config block."
+
+  local ruleset_id
+  ruleset_id=$(get_ruleset_id)
+  [[ -z "$ruleset_id" ]] && die "Ruleset '${RULESET_NAME}' does not exist. Run 'ruleset apply' first."
+  log_info "Found ruleset '${RULESET_NAME}' (id: ${ruleset_id})."
+
+  # Fetch the current full ruleset JSON so we can merge in the new bypass actor
+  local current_ruleset
+  if [[ "$DRY_RUN" == "true" ]]; then
+    log_info "[DRY-RUN] Would GET /orgs/${ORG}/rulesets/${ruleset_id}"
+    log_info "[DRY-RUN] Would append Integration actor (app_id=${CI_APP_ID}) to bypass_actors and PUT back."
+    return 0
+  fi
+
+  current_ruleset=$(gh api "/orgs/${ORG}/rulesets/${ruleset_id}" 2>&1) \
+    || die "Failed to fetch ruleset (id: ${ruleset_id}): $current_ruleset"
+
+  # Idempotency: skip if this App ID is already in the bypass list as Integration
+  local already
+  already=$(echo "$current_ruleset" \
+    | jq -r --argjson app_id "$CI_APP_ID" \
+        '.bypass_actors // [] | .[] | select(.actor_type == "Integration" and .actor_id == $app_id) | .actor_id' \
+    2>/dev/null || true)
+
+  if [[ -n "$already" ]]; then
+    log_info "App (app_id: ${CI_APP_ID}) is already a bypass actor on '${RULESET_NAME}'. Nothing to do."
+    return 0
+  fi
+
+  # Build the updated ruleset body: strip read-only fields the API rejects on PUT,
+  # then append the new bypass actor using the App ID as actor_id.
+  local updated_body
+  updated_body=$(echo "$current_ruleset" | jq \
+    --argjson app_id "$CI_APP_ID" \
+    'del(._links, .id, .node_id, .source, .source_type, .created_at, .updated_at)
+     | .bypass_actors += [{ actor_id: $app_id, actor_type: "Integration", bypass_mode: "always" }]' \
+  ) || die "Failed to build updated ruleset JSON."
+
+  log_info "Adding Integration bypass actor (app_id: ${CI_APP_ID}) to '${RULESET_NAME}'..."
+  gh api -X PUT "/orgs/${ORG}/rulesets/${ruleset_id}" \
+    --input - <<< "$updated_body" \
+    > /dev/null \
+    || die "Failed to update ruleset '${RULESET_NAME}'."
+
+  log_info "Done. Verify with: $(basename "$0") ruleset status"
+}
+
 # cmd_org_audit
 #   Read-only command — prints a human-readable summary of the current state of:
 #     • Org-level permissions and 2FA settings
@@ -698,8 +843,10 @@ usage() {
   printf "  %s [--dry-run] [--force] <command> <subcommand>\n" "$(basename "$0")"
   printf "\n"
   printf "${b}GLOBAL FLAGS${r}\n"
-  printf "  --dry-run     Print all API calls without executing them (safe preview)\n"
-  printf "  --force       Skip confirmation prompts (suitable for CI environments)\n"
+  printf "  --dry-run            Print all API calls without executing them (safe preview)\n"
+  printf "  --force              Skip confirmation prompts (suitable for CI environments)\n"
+  printf "  --app-id <id>        Override CI_APP_ID (GitHub App numeric ID)\n"
+  printf "  --pem-file <path>    Override CI_PEM_FILE (path to the .pem private key file)\n"
   printf "\n"
   printf "${b}COMMANDS${r}\n"
   printf "\n"
@@ -731,6 +878,17 @@ usage() {
   printf "      disabled, then set it as the default for all new repos. Prevents\n"
   printf "      the GitHub-managed CodeQL workflow from auto-running on new repos.\n"
   printf "\n"
+  printf "  ${b}org app-secrets${r}\n"
+  printf "      Set org-level Actions secrets CI_APP_ID and CI_APP_PRIVATE_KEY from\n"
+  printf "      the CI Automation Bot GitHub App. Requires --app-id and --pem-file\n"
+  printf "      (or the CI_APP_ID / CI_PEM_FILE config vars at the top of this script).\n"
+  printf "\n"
+  printf "  ${b}org app-bypass${r}\n"
+  printf "      Add the CI Automation Bot as a bypass actor on the '%s' ruleset\n"  "$RULESET_NAME"
+  printf "      so it can push directly to protected branches without a PR.\n"
+  printf "      Requires the ruleset to exist ('ruleset apply') and the app to be\n"
+  printf "      installed org-wide (Settings → GitHub Apps → Configure → Install).\n"
+  printf "\n"
   printf "  ${b}help${r}\n"
   printf "      Show this message.\n"
   printf "\n"
@@ -740,6 +898,8 @@ usage() {
   printf "  TEAM_NAME      = \"%s\"\n"  "$TEAM_NAME"
   printf "  TEAM_MEMBERS   = (%s)\n"    "${TEAM_MEMBERS[*]}"
   printf "  RULESET_JSON   = \"%s\"\n"  "$RULESET_JSON"
+  printf "  CI_APP_ID      = \"%s\"\n"  "$CI_APP_ID"
+  printf "  CI_PEM_FILE    = \"%s\"\n"  "$CI_PEM_FILE"
   printf "\n"
   printf "${b}QUICK START${r}\n"
   printf "  # Preview what apply would do:\n"
@@ -755,11 +915,15 @@ main() {
   # --- Parse global flags (consume them before positional args) ---------------
   while [[ $# -gt 0 ]]; do
     case "$1" in
-      --dry-run) DRY_RUN=true; shift ;;
-      --force)   FORCE=true;   shift ;;
-      --)        shift; break  ;;
-      -*)        die "Unknown flag: '$1'. Run '$(basename "$0") help' for usage." ;;
-      *)         break ;;
+      --dry-run)  DRY_RUN=true; shift ;;
+      --force)    FORCE=true;   shift ;;
+      --app-id)   [[ -n "${2:-}" ]] || die "--app-id requires a value."
+                  CI_APP_ID="$2"; shift 2 ;;
+      --pem-file) [[ -n "${2:-}" ]] || die "--pem-file requires a value."
+                  CI_PEM_FILE="$2"; shift 2 ;;
+      --)         shift; break  ;;
+      -*)         die "Unknown flag: '$1'. Run '$(basename "$0") help' for usage." ;;
+      *)          break ;;
     esac
   done
 
@@ -798,7 +962,9 @@ main() {
         enable-security)  cmd_org_enable_security  ;;
         audit)            cmd_org_audit            ;;
         disable-codeql)   cmd_org_disable_codeql   ;;
-        "")               usage; die "Missing subcommand for 'org'. Expected: harden | require-2fa | enable-security | audit | disable-codeql" ;;
+        app-secrets)      cmd_org_app_secrets      ;;
+        app-bypass)       cmd_org_app_bypass       ;;
+        "")               usage; die "Missing subcommand for 'org'. Expected: harden | require-2fa | enable-security | audit | disable-codeql | app-secrets | app-bypass" ;;
         *)                usage; die "Unknown subcommand: 'org ${subcommand}'" ;;
       esac
       ;;

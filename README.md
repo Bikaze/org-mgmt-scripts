@@ -65,6 +65,16 @@ TEAM_MEMBERS=(                      # Usernames to keep in the bypass team
   "Bikaze"
 )
 REQUIRED_APPROVALS=1
+
+# GitHub App — used by 'org app-secrets' and 'org app-bypass'
+CI_APP_ID="3018009"                 # Numeric App ID from the app's settings page
+CI_PEM_FILE="~/Downloads/...pem"    # Path to the downloaded private key file
+```
+
+`CI_APP_ID` and `CI_PEM_FILE` can also be overridden at runtime without editing the file:
+
+```bash
+./org-mgmt.sh --app-id 9999999 --pem-file /path/to/key.pem org app-secrets
 ```
 
 ---
@@ -81,6 +91,8 @@ REQUIRED_APPROVALS=1
 |---|---|
 | `--dry-run` | Prints all API calls without executing them — safe preview mode |
 | `--force` | Skips confirmation prompts — useful for CI/automated runs |
+| `--app-id <id>` | Override `CI_APP_ID` at runtime (GitHub App numeric ID) |
+| `--pem-file <path>` | Override `CI_PEM_FILE` at runtime (path to the `.pem` private key file) |
 
 ### Commands
 
@@ -170,6 +182,70 @@ The configuration keeps all other security features active:
 
 > **Note:** This only affects **new** repos going forward. Repos that already had CodeQL enabled before running this command are unaffected — disable it per-repo via **Repo → Settings → Code security** if needed.
 
+#### `org app-secrets`
+
+Sets two org-level Actions secrets that allow any workflow in the org to authenticate as the **CI Automation Bot** GitHub App:
+
+| Secret | Value |
+|---|---|
+| `CI_APP_ID` | The numeric App ID (`3018009`) |
+| `CI_APP_PRIVATE_KEY` | The full contents of the `.pem` private key file |
+
+Both secrets are created with `--visibility all` so they are available to every repository in the org.
+
+**Prerequisites (one-time, web UI):**
+1. Go to `https://github.com/organizations/apprenticeship-demo-org/settings/apps/new`
+2. Name: `CI Automation Bot`; uncheck **Active** under **Webhooks** (or leave it and use a placeholder URL)
+3. Permissions: **Contents → Read & write**, **Metadata → Read-only**
+4. Click **Create GitHub App** — note the **App ID** at the top of the page
+5. Scroll down → **Generate a private key** → saves a `.pem` file to your machine
+6. Update `CI_APP_ID` and `CI_PEM_FILE` in `org-mgmt.sh` (or use `--app-id` / `--pem-file`)
+
+```bash
+# Preview
+./org-mgmt.sh --dry-run org app-secrets
+
+# Apply (using defaults from the config block)
+./org-mgmt.sh org app-secrets
+
+# Apply with explicit overrides
+./org-mgmt.sh --app-id 3018009 --pem-file ~/Downloads/ci-bot.pem org app-secrets
+
+# Verify
+gh secret list --org apprenticeship-demo-org
+```
+
+The `.pem` file is fed to `gh secret set` via file redirect — its contents never appear in the process list.
+
+#### `org app-bypass`
+
+Adds the CI Automation Bot as a **bypass actor** on the `default-branch-protection` org ruleset, so the app can push directly to protected branches without opening a pull request.
+
+This is done by appending a bypass actor entry to the ruleset:
+
+```json
+{ "actor_id": 3018009, "actor_type": "Integration", "bypass_mode": "always" }
+```
+
+> **Important:** GitHub's Rulesets API uses the **App ID** (not the installation ID) as `actor_id` for `actor_type: "Integration"`. This is different from the App installations API.
+
+**Prerequisites:**
+- The ruleset must exist (run `ruleset apply` first)
+- The app must be installed org-wide: **Settings → GitHub Apps → Configure → Install → All repositories**
+
+```bash
+# Preview
+./org-mgmt.sh --dry-run org app-bypass
+
+# Apply
+./org-mgmt.sh org app-bypass
+
+# Verify
+./org-mgmt.sh ruleset status
+```
+
+The command is fully idempotent — re-running it when the actor is already present logs a message and exits cleanly.
+
 ---
 
 ## Typical workflow
@@ -188,7 +264,15 @@ The configuration keeps all other security features active:
 # 4. Optionally harden org-level settings
 ./org-mgmt.sh org harden
 
-# 5. To tear everything down
+# 5. Set up the CI Automation Bot GitHub App:
+#    a. Create the app in the web UI (see 'org app-secrets' prerequisites above)
+#    b. Set the org secrets
+./org-mgmt.sh org app-secrets
+#    c. Install the app org-wide in the web UI (Settings → GitHub Apps → Configure → Install)
+#    d. Add the app as a bypass actor on the ruleset
+./org-mgmt.sh org app-bypass
+
+# 6. To tear everything down
 ./org-mgmt.sh --force ruleset remove
 ```
 
