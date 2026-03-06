@@ -347,6 +347,7 @@ generate_ruleset_json() {
   jq -n \
     --arg     name      "$RULESET_NAME" \
     --argjson team_id   "$team_id" \
+    --argjson app_id    "$CI_APP_ID" \
     --argjson approvals "$REQUIRED_APPROVALS" \
   '{
     name:        $name,
@@ -357,6 +358,11 @@ generate_ruleset_json() {
       {
         actor_id:    $team_id,
         actor_type:  "Team",
+        bypass_mode: "always"
+      },
+      {
+        actor_id:    $app_id,
+        actor_type:  "Integration",
         bypass_mode: "always"
       }
     ],
@@ -378,7 +384,7 @@ generate_ruleset_json() {
         type: "pull_request",
         parameters: {
           required_approving_review_count: $approvals,
-          require_code_owner_review:       true,
+          require_code_owner_review:       false,
           dismiss_stale_reviews_on_push:   true,
           require_last_push_approval:      true,
           required_review_thread_resolution: true

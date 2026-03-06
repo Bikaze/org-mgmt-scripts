@@ -34,7 +34,7 @@ The script uses the [GitHub Organization Rulesets API](https://docs.github.com/e
 
 ### What the ruleset enforces
 
-- **Pull request required** — no one can push directly to the default branch (except the `admins` bypass team)
+- **Pull request required** — no one can push directly to the default branch (except the `admins` bypass team and the CI Automation Bot GitHub App)
 - **1 approving review required** before merging
 - **Self-approval blocked** — the person who pushed the last commit cannot also approve the PR (`require_last_push_approval`)
 - **Stale reviews dismissed** — approvals are invalidated when new commits are pushed
@@ -44,11 +44,18 @@ The script uses the [GitHub Organization Rulesets API](https://docs.github.com/e
 - **Branch deletion blocked** on the default branch
 - **Force pushes are allowed** — the `non_fast_forward` rule is intentionally absent
 
-### The `admins` team
+### Bypass actors
 
-A dedicated `admins` team is created and synced automatically before any ruleset operation. Members of this team are the **only** actors who can bypass all ruleset rules — they can push directly, merge without a review, and merge without waiting for CI.
+Two actors are allowed to bypass the ruleset — they can push directly to protected branches, merge without a review, and merge without waiting for CI:
 
-To add or remove admins, edit the `TEAM_MEMBERS` array at the top of `org-mgmt.sh` and re-run `ruleset apply`.
+| Actor | Type | Added by |
+|---|---|---|
+| `admins` team | Team | `ruleset apply` (automatic) |
+| CI Automation Bot | GitHub App (`Integration`) | `org app-bypass` (manual step) |
+
+**`admins` team** — created and synced automatically before any ruleset operation. To add or remove members, edit the `TEAM_MEMBERS` array at the top of `org-mgmt.sh` and re-run `ruleset apply`.
+
+**CI Automation Bot** — a GitHub App that allows CI workflows to push directly to `main` (e.g. committing auto-generated files) without opening a pull request. Added to the bypass list via `org app-bypass` using `actor_type: "Integration"` and `actor_id` equal to the App ID (`3018009`). Must be set up separately — see `org app-secrets` and `org app-bypass` under [Usage](#usage).
 
 ---
 
